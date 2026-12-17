@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use log::{error, info};
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{Migrate, MigrateError, Migration, Migrator};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Executor};
 
@@ -91,9 +91,25 @@ pub async fn migrate(database_url: &str, project: &str, extra_schemas: &[&str]) 
             return Err(Error::Migrate(e));
         }
     };
-    info!("Running migrations...");
+    let pending = match pending_migrations(&postgres_pool, &migrator).await {
+        Ok(pending) => pending,
+        Err(e) => {
+            error!("Error checking applied migrations: {}", e);
+            recreate_views(&postgres_pool, &views).await?;
+            return Err(Error::Migrate(e));
+        }
+    };
+    if pending.is_empty() {
+        info!("No pending migrations.");
+    } else {
+        info!("Running {} pending migration(s)...", pending.len());
+    }
     match migrator.run(&postgres_pool).await {
-        Ok(()) => info!("Migrations applied successfully."),
+        Ok(()) => {
+            for m in &pending {
+                info!("Applied migration {} ({})", m.version, m.description);
+            }
+        }
         Err(e) => {
             error!("Error applying migrations: {}", e);
             recreate_views(&postgres_pool, &views).await?;
@@ -119,6 +135,26 @@ pub fn add_migration(project: &str, name: &str) -> Result<PathBuf, Error> {
     let path = Path::new(&dir).join(format!("{timestamp}_{slug}.sql"));
     fs::write(&path, "-- Add migration script here\n")?;
     Ok(path)
+}
+
+/// Returns the migrations from `migrator` that have not yet been applied, in order.
+async fn pending_migrations<'a>(
+    pool: &sqlx::PgPool,
+    migrator: &'a Migrator,
+) -> Result<Vec<&'a Migration>, MigrateError> {
+    const TABLE: &str = "_sqlx_migrations";
+    // Scoped so the single pooled connection is released before `Migrator::run` needs it.
+    let applied = {
+        let mut conn = pool.acquire().await?;
+        // Idempotent; `Migrator::run` does the same. Needed so a first run has a table to read.
+        conn.ensure_migrations_table(TABLE).await?;
+        conn.list_applied_migrations(TABLE).await?
+    };
+    Ok(migrator
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+        .filter(|m| !applied.iter().any(|a| a.version == m.version))
+        .collect())
 }
 
 async fn recreate_views(postgres_pool: &sqlx::PgPool, views: &[(String, String)]) -> Result<(), Error> {
